@@ -31,26 +31,41 @@ higher and noisier than 10 GiB. No samples were dropped to force a ranking.
 
 From `/Users/jyxc-dz-0101673/Desktop/pmos`, using the existing prepared state:
 
+Relocation is complete: all 12 former top-level Python scripts are in `scripts/`.
+Keep the workspace root as the working directory. The relocated entry points are:
+
+- `scripts/native_api_bench.py`, `scripts/native_jit_bench.py`, `scripts/native_llama_bench.py`
+- `scripts/complete_qwen_round.py`, `scripts/report_qwen_round.py`, `scripts/rerun_pmos_resident.py`
+- `scripts/run_llama_monitored.py`, `scripts/download_assets.py`, `scripts/download_qwen.py`
+- `scripts/download_qwen_gguf.py`, `scripts/inspect_pmos_memory.py`, `scripts/pmos_residency_report.py`
+
+Implementation examples, including `benchmark.py`, `strategies.py`, `pack.py`,
+and `check_expert.py`, stay in `mlx-lm/examples/pmos/`.
+The nine loose llama CPU-smoke/watchdog `.json`, `.log`, and `.memory.jsonl`
+files are now in `logs/`. For future watchdog runs, use output prefixes such as
+`logs/name` or `$ROOT/logs/name`; bare prefixes are automatically routed to `logs/`.
+Historical commands and paths recorded in JSON/results reports remain unchanged.
+
 ```sh
 .venv/bin/python mlx-lm/examples/pmos/benchmark.py run --strategy Fixed-Wait-then-GPU --budget-gib 10 --repeats 3
 .venv/bin/python mlx-lm/examples/pmos/benchmark.py run --strategy Fixed-Ready-first --budget-gib 10 --repeats 3
 .venv/bin/python mlx-lm/examples/pmos/benchmark.py run --strategy Mutable-cross-layer-Ready-first --budget-gib 10 --repeats 3
-.venv/bin/python native_api_bench.py --engine jit --budget-gib 10 --repeats 3 --run-id api --run
-.venv/bin/python native_api_bench.py --engine mlx --budget-gib 10 --repeats 3 --run-id api --run
-.venv/bin/python complete_qwen_round.py --retry-port-conflicts
-.venv/bin/python report_qwen_round.py --write
+.venv/bin/python scripts/native_api_bench.py --engine jit --budget-gib 10 --repeats 3 --run-id api --run
+.venv/bin/python scripts/native_api_bench.py --engine mlx --budget-gib 10 --repeats 3 --run-id api --run
+.venv/bin/python scripts/complete_qwen_round.py --retry-port-conflicts
+.venv/bin/python scripts/report_qwen_round.py --write
 .venv/bin/python mlx-lm/examples/pmos/benchmark.py summarize
 ```
 
 Use `--budget-gib 14` for the other budget. These are reproduction commands,
 not a request to rerun the completed round. Existing result names are protected.
-`complete_qwen_round.py` schedules PMOS, API, and llama requests sequentially,
+`scripts/complete_qwen_round.py` schedules PMOS, API, and llama requests sequentially,
 retains canonical completed/failed runs, and can retry port conflicts while
 preserving their diagnostic records. Incomplete existing records need inspection.
 For additional PMOS/API measurements, choose a fresh `--run-id recheck`.
 Such noncanonical reruns are retained separately, **not silently averaged**.
 
-The root `report_qwen_round.py` is authoritative and consumes canonical
+The reporter `scripts/report_qwen_round.py` is authoritative and consumes canonical
 `performance-*.json`, `native-api-*-api.json`, and repeated llama records.
 Its `--write` and `benchmark.py summarize` produce the same `TPOT.md`,
 `TPOT.csv`, and `tinyverification.json`, without changing raw results.
@@ -78,7 +93,7 @@ No native-engine modifications or OS-global memory changes are used.
 
 The corrected PMOS campaign uses three fresh-process repetitions in balanced
 policy/budget order and reverses prompt order in the middle round. Native
-baseline JSON files are unchanged. `rerun_pmos_resident.py` preserves originals
+baseline JSON files are unchanged. `scripts/rerun_pmos_resident.py` preserves originals
 and validates all new sessions before replacing the six canonical cells; its
 existing campaign/archive guard prevents accidental reuse. Archived originals,
 session data and A/B diagnostics live under the result directory's `diagnostics/`.

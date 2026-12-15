@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # Select the unmodified checkout before *any* mlx_lm import, including strategies.
 UPSTREAM = any(a in ("Upstream-Resident", "--strategy=Upstream-Resident") for a in sys.argv)
 sys.path.insert(0, str(ROOT / ("mlx-lm-upstream" if UPSTREAM else "mlx-lm")))
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -573,7 +573,7 @@ def run(args):
 
 
 def summarize(args):
-    subprocess.run([sys.executable, str(ROOT / "report_qwen_round.py"), "--write"], check=True)
+    subprocess.run([sys.executable, str(ROOT / "scripts/report_qwen_round.py"), "--write"], check=True)
     return 0
 
 

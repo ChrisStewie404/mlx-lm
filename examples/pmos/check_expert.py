@@ -123,7 +123,7 @@ def main():
                     48, 40, 256, 8, 2048, 512, "bfloat16"):
                 raise ValueError("Unexpected packed expert geometry or pool capacity")
             switch = OffloadedSwitch(pool, 0)
-            switch._next_gate = None
+            switch._skip_gate = None
             for x, indices, expected, expected_bits in inputs:
                 pool.initialize([(0, expert) for expert in range(4)])
                 pool.slab.prime()

@@ -201,7 +201,7 @@ def drain(pool):
     mx.synchronize()
 
 
-def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0, wired_mode="resident", runtime_reserve_mib=1024):
+def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0, wired_mode="resident", runtime_reserve_mib=1024, prefetch_depth=3):
     total = budget_gib * GIB
     recommended = int(mx.device_info()["max_recommended_working_set_size"])
     effective = min(total - HOST_MARGIN, recommended)
@@ -254,14 +254,16 @@ def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
     monitor.check(sample=True)
     if allowance < 0:
         raise MemoryError("Resident weights and explicit reserves leave no expert-pool allowance")
-    pool = ExpertPool(PACKED, allowance / MIB, strategy)
+    pool = ExpertPool(PACKED, allowance / MIB, strategy, prefetch_depth=prefetch_depth)
     try:
         model._pool = pool
         for layer in model.layers:
             layer.mlp.switch_mlp._pool = pool
-        for layer, following in zip(model.layers, model.layers[1:]):
+        for layer, following in zip(model.layers, model.layers[2:]):
             # Bind only after quantization/loading; never construct a float router copy.
-            layer.mlp.switch_mlp._next_gate = following.mlp.gate
+            # Two layers ahead: the prediction is read at the next layer and must still
+            # precede its target.
+            layer.mlp.switch_mlp._skip_gate = following.mlp.gate
         estimated = resident + pool.allocated_bytes + ALLOCATOR_RESERVE + state_reserve + runtime_reserve
         allocation.update(slots=pool.capacity, persistent_pool_bytes=pool.capacity * layout.payload_nbytes,
                           slot_stride_bytes=layout.stride, expert_payload_bytes=layout.payload_nbytes,
@@ -448,7 +450,8 @@ def run(args):
               "architecture_supported": True, "environment": environment(), "notes": NOTES,
               "status": "running", "allocation": {}, "rows": [], "quick_correctness": [],
               "tolerance_maxabs": TOLERANCE, "timing_protocol": "gpu-prepared-resident-cache-v2",
-              "repeats": args.repeats, "repeat_start": args.repeat_start}
+              "repeats": args.repeats, "repeat_start": args.repeat_start,
+              "prefetch_depth": args.prefetch_depth}
     pool = monitor = None
     try:
         if args.strategy == "Upstream-Resident":
@@ -474,7 +477,7 @@ def run(args):
         monitor = ProcessMonitor(args.budget_gib * GIB)
         model, pool = load_runtime(args.strategy, args.budget_gib, monitor, report["allocation"],
                                    max(c["prefill_state_bytes"] for c in manifest["cases"]), args.wired_mode,
-                                   args.runtime_reserve_mib)
+                                   args.runtime_reserve_mib, args.prefetch_depth)
         traces = [TraceSwitch(layer.mlp.switch_mlp, monitor) for layer in model.layers]
         for layer, trace in zip(model.layers, traces):
             layer.mlp.switch_mlp = trace
@@ -598,6 +601,9 @@ def main():
                        help="Runtime/headroom allowance separate from KV, allocator cache and landing slots")
     bench.add_argument("--prime-resident", action=argparse.BooleanOptionalAction, default=True,
                        help="Read-only GPU cache preparation after CPU reset; setup time reported separately")
+    bench.add_argument("--prefetch-depth", type=int, default=3, choices=range(0, 9), metavar="0..8",
+                       help="Mutable-policy next-layer predicted experts and concurrent prefetch cap "
+                            "(0 disables prediction; 3 reproduces the published campaign)")
     commands.add_parser("summarize")
     args = parser.parse_args()
     if args.command == "run" and args.run_id and not re.fullmatch(r"[A-Za-z0-9_]+", args.run_id):

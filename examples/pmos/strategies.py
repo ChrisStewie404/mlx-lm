@@ -111,14 +111,19 @@ class Slab:
 
 
 class ExpertPool:
-    def __init__(self, root, budget_mib, strategy, threads=8, trace=False):
+    def __init__(self, root, budget_mib, strategy, threads=8, trace=False, prefetch_depth=3):
         if strategy not in STRATEGIES:
             raise ValueError(f"Unknown strategy: {strategy}")
         if not math.isfinite(budget_mib) or budget_mib < 0 or threads < 1:
             raise ValueError("Invalid expert-pool budget or I/O thread count")
+        if not isinstance(prefetch_depth, int) or not 0 <= prefetch_depth <= 16:
+            raise ValueError("Invalid next-layer prefetch depth")
         self.root = Path(root)
         self.strategy = strategy
         self.mutable = strategy == STRATEGIES[2]
+        # Predicted next-layer experts requested per layer, and the concurrent
+        # prefetch read cap. 3 reproduces the published campaign.
+        self.prefetch_depth = prefetch_depth
         manifest = json.loads((self.root / "manifest.json").read_text())
         raw_layout = (self.root / "layout.json").read_bytes()
         recorded = [f for f in manifest.get("files", []) if f["path"] == "layout.json"]
@@ -149,6 +154,10 @@ class ExpertPool:
         self.entries = OrderedDict()
         self.pending = {}
         self.prefetched = set()
+        # One queued, unmaterialized next-layer prediction: (target layer, ids array).
+        # Materializing it costs a host sync, so it is carried to the following
+        # layer and read there, where a sync is already required.
+        self.prediction = None
         self.free = list(range(self.capacity - 1, -1, -1))
         self._scratch_pending = {}
         self._ranking = []
@@ -221,6 +230,7 @@ class ExpertPool:
         self.entries.clear()
         self.pending.clear()
         self.prefetched.clear()
+        self.prediction = None
         self._scratch_pending.clear()
         self.free = list(range(self.capacity - 1, -1, -1))
         self._ranking = ranking
@@ -287,12 +297,38 @@ class ExpertPool:
         for expert in ids:
             self.pending.pop((layer, expert), None)
 
+    def queue_prediction(self, layer, ids):
+        """Hand over a prediction for `layer` that is queued on GPU but not yet read.
+
+        The array is never materialized here: `.tolist()` would block the host until
+        the GPU drained, at the tail of the current layer, which is exactly the
+        overlap this deferral exists to protect.
+        """
+        if not self.mutable or not self.prefetch_depth:
+            return
+        self.prediction = (layer, ids)
+
+    def take_prediction(self):
+        """Read the prediction queued one layer ago; returns (layer, ids) or None.
+
+        Call this only after the caller's own `mx.eval`. The array was enqueued
+        before this layer's input existed, so that evaluation has already completed
+        it and the copy adds no further wait.
+        """
+        pending = self.prediction
+        if pending is None:
+            return None
+        self.prediction = None
+        layer, ids = pending
+        return layer, ids.tolist()
+
     def prefetch(self, layer, ids, protected):
-        if not self.mutable or not 0 <= layer < self.layout.layers:
+        depth = self.prefetch_depth
+        if not self.mutable or not depth or not 0 <= layer < self.layout.layers:
             return
         protected = set(protected)
-        available = max(0, 3 - sum(not f.done() for f in self.pending.values()))
-        for _, expert in self._keys(layer, list(dict.fromkeys(ids))[:min(3, self.layout.top_k)]):
+        available = max(0, depth - sum(not f.done() for f in self.pending.values()))
+        for _, expert in self._keys(layer, list(dict.fromkeys(ids))[:min(depth, self.layout.top_k)]):
             if not available:
                 break
             key = (layer, expert)
@@ -327,8 +363,10 @@ class OffloadedSwitch(nn.Module):
     def __init__(self, pool, layer):
         super().__init__()
         self._pool, self._layer = pool, layer
-        # The harness binds the next layer's *quantized* router, not a float copy.
-        self._next_gate = None
+        # The harness binds layer+2's *quantized* router, not a float copy. Predicting
+        # two layers ahead lets the prediction be read at the next layer's existing
+        # host sync and still be issued before its target layer runs.
+        self._skip_gate = None
 
     def _compute(self, x, slots, paired=False):
         rhs = mx.array(slots if paired else [slots], dtype=mx.uint32)
@@ -376,14 +414,19 @@ class OffloadedSwitch(nn.Module):
         output_shape = (*indices.shape, x.shape[-1])
         flat = x.reshape(-1, x.shape[-1])
         predicted = None
-        if flat.shape[0] == 1 and pool.mutable and self._next_gate is not None:
-            predicted = mx.argsort(-self._next_gate(x), axis=-1)[..., :3].reshape(-1)
+        if flat.shape[0] == 1 and pool.mutable and pool.prefetch_depth and self._skip_gate is not None:
+            width = min(pool.prefetch_depth, pool.layout.top_k)
+            predicted = mx.argsort(-self._skip_gate(x), axis=-1)[..., :width].reshape(-1)
         # Evaluating x also fences the preceding layer's slot reads, even if a
         # caller supplies routing indices that were evaluated independently.
         mx.eval(x, indices)
         routes = indices.reshape(-1, k).tolist()
         if flat.shape[0] != 1:
             return self._prefill(flat, routes).reshape(output_shape)
+        # The prediction queued one layer ago is already computed, so reading it
+        # here costs a copy rather than a stall. Its target is this layer's
+        # successor, which has not run yet.
+        ready = pool.take_prediction()
         ids = routes[0]
         hits, misses, slots, futures, protected = pool.demand(self._layer, ids)
         outputs, order = [], []
@@ -396,10 +439,18 @@ class OffloadedSwitch(nn.Module):
                 pool.trace.append({"event": "resident_submit", "layer": self._layer,
                                     "time": time.perf_counter()})
         # Prediction is optional work. Submit it only after current demand I/O
-        # and resident computation have started, never as their prerequisite.
+        # and resident computation have started, never as their prerequisite,
+        # and hand it on unread so no host sync lands on this layer's tail.
         if predicted is not None:
             mx.async_eval(predicted)
+            pool.queue_prediction(self._layer + 2, predicted)
+        # Issue the deferred reads only once this layer's demand reads have
+        # landed, so prefetch never competes with the critical path for I/O
+        # threads. The deferred prediction targets the next layer, so reads can
+        # overlap the remaining expert work and the next attention/router work.
         pool.wait(self._layer, ids, futures)
+        if ready is not None:
+            pool.prefetch(ready[0], ready[1], protected)
         rest = list(range(k)) if pool.strategy == STRATEGIES[0] else misses
         if rest:
             outputs.append(self._compute(flat, [slots[i] for i in rest]))
@@ -407,9 +458,6 @@ class OffloadedSwitch(nn.Module):
         result = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         if order != list(range(k)):
             result = result[:, mx.array([order.index(i) for i in range(k)])]
-        if predicted is not None:
-            mx.async_eval(result)
-            pool.prefetch(self._layer + 1, predicted.tolist(), protected)
         return result.reshape(output_shape)
 
 

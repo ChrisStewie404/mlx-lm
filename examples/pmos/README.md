@@ -24,8 +24,17 @@ without MTP or multimodal inputs.
 The PMOS results use process-local wiring and read-only GPU slab preparation
 after every ranked cache reset. Preparation cost is recorded separately from
 TPOT. Mutable-cross-layer-Ready-first also has reserved runtime headroom, and
-next-layer prediction no longer delays current-layer demand reads. The measured
+prediction no longer reads IDs back at the current layer's tail. Layer i uses
+the quantized router of layer i+2; layer i+1 consumes the prediction at its
+existing synchronization point and starts prefetch after demand reads finish.
+Prediction uses the existing GPU stream; this is deferred readback, not a
+separate GPU compute stream. No predictor training is needed. The measured
 results are in the main TPOT table and residency diagnostic report.
+
+The asynchronous implementation and expert-count sweep are recorded separately
+in `../../../m5-16g-results/qwen3.6-35b-a3b-3bit/ABLATIONS.md`; the main table
+still contains the earlier implementation's measurements. `--prefetch-depth`
+sets the predicted expert count (0 disables prediction, default 3).
 
 See [PMOS_FIX.md](../../../m5-16g-results/qwen3.6-35b-a3b-3bit/PMOS_FIX.md)
 for diagnostics and setup costs. PMOS records are under

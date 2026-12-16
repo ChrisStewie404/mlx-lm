@@ -201,15 +201,17 @@ def drain(pool):
     mx.synchronize()
 
 
-def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0, wired_mode="resident"):
+def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0, wired_mode="resident", runtime_reserve_mib=1024):
     total = budget_gib * GIB
     recommended = int(mx.device_info()["max_recommended_working_set_size"])
     effective = min(total - HOST_MARGIN, recommended)
     state_reserve = max(STATE_RESERVE, saved_state_bytes + 64 * MIB)
+    runtime_reserve = runtime_reserve_mib * MIB
     allocation.update(requested_process_limit_bytes=total, host_margin_bytes=HOST_MARGIN,
                       metal_recommended_bytes=recommended, effective_mlx_limit_bytes=effective,
                       allocator_reserve_bytes=ALLOCATOR_RESERVE,
-                      state_transient_reserve_bytes=state_reserve,
+                       state_transient_reserve_bytes=state_reserve,
+                       runtime_reserve_bytes=runtime_reserve,
                       saved_prefill_state_bytes=saved_state_bytes)
     mx.set_memory_limit(effective)
     mx.set_cache_limit(ALLOCATOR_RESERVE)
@@ -246,7 +248,7 @@ def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
     mx.clear_cache()
     resident = mx.get_active_memory()
     scratch = layout.top_k * layout.payload_nbytes
-    allowance = effective - resident - ALLOCATOR_RESERVE - state_reserve - scratch
+    allowance = effective - resident - ALLOCATOR_RESERVE - state_reserve - scratch - runtime_reserve
     allocation.update(resident_mlx_active_bytes=resident, scratch_bytes=scratch,
                       requested_persistent_pool_bytes=allowance)
     monitor.check(sample=True)
@@ -260,7 +262,7 @@ def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
         for layer, following in zip(model.layers, model.layers[1:]):
             # Bind only after quantization/loading; never construct a float router copy.
             layer.mlp.switch_mlp._next_gate = following.mlp.gate
-        estimated = resident + pool.allocated_bytes + ALLOCATOR_RESERVE + state_reserve
+        estimated = resident + pool.allocated_bytes + ALLOCATOR_RESERVE + state_reserve + runtime_reserve
         allocation.update(slots=pool.capacity, persistent_pool_bytes=pool.capacity * layout.payload_nbytes,
                           slot_stride_bytes=layout.stride, expert_payload_bytes=layout.payload_nbytes,
                           pool_allocated_bytes=pool.allocated_bytes,
@@ -471,7 +473,8 @@ def run(args):
         report.update(state_sha256=fingerprint(STATE / "manifest.json"), tokens=manifest["tokens"])
         monitor = ProcessMonitor(args.budget_gib * GIB)
         model, pool = load_runtime(args.strategy, args.budget_gib, monitor, report["allocation"],
-                                   max(c["prefill_state_bytes"] for c in manifest["cases"]), args.wired_mode)
+                                   max(c["prefill_state_bytes"] for c in manifest["cases"]), args.wired_mode,
+                                   args.runtime_reserve_mib)
         traces = [TraceSwitch(layer.mlp.switch_mlp, monitor) for layer in model.layers]
         for layer, trace in zip(model.layers, traces):
             layer.mlp.switch_mlp = trace
@@ -591,6 +594,8 @@ def main():
     bench.add_argument("--run-id", default="")
     bench.add_argument("--wired-mode", choices=("resident", "unwired"), default="resident",
                        help="unwired reproduces the old residency bug for diagnostic A/B only")
+    bench.add_argument("--runtime-reserve-mib", type=int, choices=(0, 1024), default=1024,
+                       help="Runtime/headroom allowance separate from KV, allocator cache and landing slots")
     bench.add_argument("--prime-resident", action=argparse.BooleanOptionalAction, default=True,
                        help="Read-only GPU cache preparation after CPU reset; setup time reported separately")
     commands.add_parser("summarize")

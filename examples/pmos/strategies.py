@@ -380,7 +380,7 @@ class OffloadedSwitch(nn.Module):
             predicted = mx.argsort(-self._next_gate(x), axis=-1)[..., :3].reshape(-1)
         # Evaluating x also fences the preceding layer's slot reads, even if a
         # caller supplies routing indices that were evaluated independently.
-        mx.eval(x, indices, *([] if predicted is None else [predicted]))
+        mx.eval(x, indices)
         routes = indices.reshape(-1, k).tolist()
         if flat.shape[0] != 1:
             return self._prefill(flat, routes).reshape(output_shape)
@@ -394,7 +394,11 @@ class OffloadedSwitch(nn.Module):
             order.extend(hits)
             if pool.trace is not None:
                 pool.trace.append({"event": "resident_submit", "layer": self._layer,
-                                   "time": time.perf_counter()})
+                                    "time": time.perf_counter()})
+        # Prediction is optional work. Submit it only after current demand I/O
+        # and resident computation have started, never as their prerequisite.
+        if predicted is not None:
+            mx.async_eval(predicted)
         pool.wait(self._layer, ids, futures)
         rest = list(range(k)) if pool.strategy == STRATEGIES[0] else misses
         if rest:

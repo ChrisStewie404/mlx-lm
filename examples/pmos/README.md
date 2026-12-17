@@ -9,7 +9,7 @@ without MTP or multimodal inputs.
 |---|---|---|
 | Fixed-Wait-then-GPU | Development-ranked fixed set | Wait for misses, then execute selected experts |
 | Fixed-Ready-first | Same fixed set | Execute ready experts while misses load |
-| Mutable-cross-layer-Ready-first | Same initial set, global LRU | Ready-first with bounded next-layer-router prefetch |
+| Mutable-cross-layer-Ready-first | Same initial set, global LRU | Ready-first with asynchronous two-layer-lookahead prefetch |
 
 ## Local Implementation
 
@@ -24,20 +24,16 @@ without MTP or multimodal inputs.
 The PMOS results use process-local wiring and read-only GPU slab preparation
 after every ranked cache reset. Preparation cost is recorded separately from
 TPOT. Mutable-cross-layer-Ready-first also has reserved runtime headroom, and
-prediction no longer reads IDs back at the current layer's tail. Layer i uses
-the quantized router of layer i+2; layer i+1 consumes the prediction at its
-existing synchronization point and starts prefetch after demand reads finish.
-Prediction uses the existing GPU stream; this is deferred readback, not a
-separate GPU compute stream. No predictor training is needed. The measured
-results are in the main TPOT table and residency diagnostic report.
+prediction is asynchronous. Layer i uses the quantized router of layer i+2;
+layer i+1 consumes the prediction at its existing synchronization point and
+starts prefetch after demand reads finish. Prediction uses the existing GPU
+stream; this is deferred readback, not a separate GPU compute stream. No
+predictor training is needed. The measured results are in the main TPOT table
+and `ABLATIONS.md`.
 
-The asynchronous implementation and expert-count sweep are recorded separately
-in `../../../m5-16g-results/qwen3.6-35b-a3b-3bit/ABLATIONS.md`; the main table
-still contains the earlier implementation's measurements. `--prefetch-depth`
-sets the predicted expert count (0 disables prediction, default 3).
-
-See [PMOS_FIX.md](../../../m5-16g-results/qwen3.6-35b-a3b-3bit/PMOS_FIX.md)
-for diagnostics and setup costs. PMOS records are under
+`--prefetch-depth` sets the predicted expert count (0 disables prediction, 3 is
+the default, and the main TPOT table uses 6; see `ABLATIONS.md` for the
+sweep). PMOS records are under
 `../../../m5-16g-results/qwen3.6-35b-a3b-3bit/`, named
 `performance-<strategy>-<budget>GiB[-<run-id>].json`.
 

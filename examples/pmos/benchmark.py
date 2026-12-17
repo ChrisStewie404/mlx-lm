@@ -504,12 +504,23 @@ def run(args):
                 before = dict(pool.stats) if pool is not None else {}
                 vm_before = vm_snapshot()
                 token, generated, times = case["pending"], [case["pending"]], []
+                # Diagnostic sampling runs between steps, never inside a timed interval.
+                diagnostics, previous = [], dict(pool.stats) if pool is not None else {}
                 start = time.perf_counter()
                 for _ in range(manifest["tokens"] - 1):
                     tick = time.perf_counter()
                     token, logits = step(model, cache, token, monitor)
                     times.append((time.perf_counter() - tick) * 1000)
                     generated.append(token)
+                    if args.step_diagnostics and pool is not None:
+                        current = dict(pool.stats)
+                        diagnostics.append({"step": len(times) - 1, "ms": times[-1],
+                                            "pending": len(pool.pending), "entries": len(pool.entries),
+                                            **{k: current.get(k, 0) - previous.get(k, 0)
+                                               for k in ("hits", "misses", "demand_reads", "prefetch_reads",
+                                                         "prefetch_used", "prefetch_late", "prefetch_wasted",
+                                                         "prefetch_skipped", "evictions", "io_wait_s")}})
+                        previous = current
                 end = time.perf_counter()
                 drain(pool)
                 drained = time.perf_counter()
@@ -527,6 +538,7 @@ def run(args):
                         "resident_prime_enabled": args.prime_resident, "resident_prime_ms": prime_ms,
                         "vm_delta": {k: vm_after[k] - vm_before[k] for k in vm_before if k != "page_bytes"},
                        "mlx_active_bytes": mx.get_active_memory(), "mlx_peak_bytes": mx.get_peak_memory(),
+                       "step_diagnostics": diagnostics,
                        "io_deltas": {k: stats.get(k, 0) - before.get(k, 0) for k in stats.keys() | before.keys()}}
                 report["rows"].append(row)
                 write_json(path, report)
@@ -592,13 +604,15 @@ def main():
     bench.add_argument("--strategy", required=True, choices=CHOICES)
     bench.add_argument("--budget-gib", type=int, choices=(10, 14), required=True)
     bench.add_argument("--repeats", type=int, default=3, choices=range(1, 11), metavar="1..10")
-    bench.add_argument("--repeat-start", type=int, default=0, choices=range(3),
+    bench.add_argument("--repeat-start", type=int, default=0, choices=range(16), metavar="0..15",
                        help="Repetition index for a fresh-process balanced campaign")
     bench.add_argument("--run-id", default="")
     bench.add_argument("--wired-mode", choices=("resident", "unwired"), default="resident",
                        help="unwired reproduces the old residency bug for diagnostic A/B only")
     bench.add_argument("--runtime-reserve-mib", type=int, choices=(0, 1024), default=1024,
                        help="Runtime/headroom allowance separate from KV, allocator cache and landing slots")
+    bench.add_argument("--step-diagnostics", action="store_true",
+                       help="Record per-step cache/I-O counters between timed steps; diagnostic runs only")
     bench.add_argument("--prime-resident", action=argparse.BooleanOptionalAction, default=True,
                        help="Read-only GPU cache preparation after CPU reset; setup time reported separately")
     bench.add_argument("--prefetch-depth", type=int, default=3, choices=range(0, 9), metavar="0..8",

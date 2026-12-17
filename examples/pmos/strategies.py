@@ -296,6 +296,13 @@ class ExpertPool:
         self.stats["io_wait_s"] += time.perf_counter() - start
         for expert in ids:
             self.pending.pop((layer, expert), None)
+        # A resident slot whose read finished needs no further tracking: demand()
+        # and _slot() both treat "no pending future" as ready. Prefetched keys that
+        # are never demanded would otherwise accumulate for the whole request and
+        # make the per-layer prefetch scan grow without bound.
+        if len(self.pending) > self.layout.top_k:
+            for key in [k for k, f in self.pending.items() if f.done()]:
+                del self.pending[key]
 
     def queue_prediction(self, layer, ids):
         """Hand over a prediction for `layer` that is queued on GPU but not yet read.

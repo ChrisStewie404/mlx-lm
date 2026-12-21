@@ -41,7 +41,18 @@ RESULTS = ROOT / "m5-16g-results/qwen3.6-35b-a3b-3bit"
 PROMPTS = ROOT / "prompts/qwen3.6-eval.json"
 CHOICES = (*STRATEGIES, "Upstream-Resident")
 GIB, MIB = 1024**3, 1024**2
-HOST_MARGIN, ALLOCATOR_RESERVE, STATE_RESERVE = 1280 * MIB, 256 * MIB, 256 * MIB
+# Measured at 10 and 14 GiB (see SLOTS.md): the sampled process peak above the
+# resident weights plus the persistent expert pool is about 200 MiB.
+NON_MLX_OVERHEAD = 144 * MIB   # process memory outside MLX, measured 129 MiB
+MLX_CACHE_LIMIT = 80 * MIB     # mx.set_cache_limit; measured cache peak 71 MiB
+STATE_TRANSIENT = 16 * MIB     # activations above the saved prompt state
+SAFETY_MARGIN = 256 * MIB      # explicit headroom never allocated to the pool
+# Measured cliff at 14 GiB: once MLX peak active memory crosses 95% of Metal's
+# recommended working set, decode slows by about 30% (7,900 slots fast at
+# 12.076 GB peak; 8,000 slots slow at 12.181 GB). Adding 32 MB of MLX memory to
+# the fast 7,900-slot run reproduces the slowdown; adding 150 MB of host memory
+# does not, so the cap applies to MLX active memory only.
+METAL_WORKING_SET_FRACTION = 0.95
 TOLERANCE = 0.02
 NOTES = [
     "Two evaluation prompts: first ShareGPT and first HumanEval; last 128 Qwen chat-template IDs, thinking disabled.",
@@ -201,23 +212,68 @@ def drain(pool):
     mx.synchronize()
 
 
-def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0, wired_mode="resident", runtime_reserve_mib=1024, prefetch_depth=3):
+def ledger_entry(label, monitor, allocation):
+    """Record every measured memory component against the total-process cap."""
+    sample = monitor.sample()
+    effective = allocation.get("effective_mlx_limit_bytes", monitor.limit)
+    peak = mx.get_peak_memory()
+    process_peak = max(sample["peak_rss_bytes"], sample["peak_footprint_bytes"])
+    stride = allocation.get("slot_stride_bytes") or 0
+    entry = {"label": label, "process_cap_bytes": monitor.limit,
+             "mlx_active_bytes": mx.get_active_memory(), "mlx_peak_bytes": peak,
+             "mlx_cache_bytes": mx.get_cache_memory(), "mlx_limit_bytes": effective,
+             "process_rss_bytes": sample["rss_bytes"],
+             "process_footprint_bytes": sample["footprint_bytes"],
+             "peak_rss_bytes": sample["peak_rss_bytes"],
+             "peak_footprint_bytes": sample["peak_footprint_bytes"],
+             "process_peak_headroom_bytes": monitor.limit - process_peak,
+             "mlx_peak_headroom_bytes": effective - peak,
+             "non_mlx_peak_bytes": process_peak - peak,
+             "process_headroom_slots": (monitor.limit - process_peak) // stride if stride else None}
+    allocation.setdefault("ledger", []).append(entry)
+    return entry
+
+
+def print_ledger(report):
+    allocation = report.get("allocation", {})
+    for entry in allocation.get("ledger", []):
+        print("ledger " + " ".join(f"{k}={v}" for k, v in entry.items()), flush=True)
+    for key in ("safety_margin_bytes", "non_mlx_overhead_bytes", "effective_mlx_limit_bytes",
+                "metal_working_set_cap_bytes", "active_budget_bytes",
+                "allocator_reserve_bytes", "state_transient_reserve_bytes",
+                "saved_prefill_state_bytes", "scratch_bytes", "resident_mlx_active_bytes",
+                "formula_slots", "slots", "slot_stride_bytes", "pool_allocated_bytes",
+                "estimated_process_bytes", "estimated_process_headroom_bytes",
+                "estimated_process_with_reserves_bytes"):
+        if key in allocation:
+            print(f"ledger_reserve {key}={allocation[key]}", flush=True)
+
+
+def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
+                 wired_mode="resident", safety_margin_mib=256, prefetch_depth=3,
+                 capacity_slots=None):
     total = budget_gib * GIB
     recommended = int(mx.device_info()["max_recommended_working_set_size"])
-    effective = min(total - HOST_MARGIN, recommended)
-    state_reserve = max(STATE_RESERVE, saved_state_bytes + 64 * MIB)
-    runtime_reserve = runtime_reserve_mib * MIB
-    allocation.update(requested_process_limit_bytes=total, host_margin_bytes=HOST_MARGIN,
-                      metal_recommended_bytes=recommended, effective_mlx_limit_bytes=effective,
-                      allocator_reserve_bytes=ALLOCATOR_RESERVE,
-                       state_transient_reserve_bytes=state_reserve,
-                       runtime_reserve_bytes=runtime_reserve,
+    safety_margin = safety_margin_mib * MIB
+    working_set_cap = int(recommended * METAL_WORKING_SET_FRACTION)
+    mlx_total_limit = total - safety_margin - NON_MLX_OVERHEAD
+    active_budget = min(mlx_total_limit - MLX_CACHE_LIMIT, working_set_cap)
+    mlx_limit = active_budget + MLX_CACHE_LIMIT
+    state_reserve = saved_state_bytes + STATE_TRANSIENT
+    allocation.update(requested_process_limit_bytes=total, safety_margin_bytes=safety_margin,
+                      metal_recommended_bytes=recommended,
+                      metal_working_set_cap_bytes=working_set_cap,
+                      active_budget_bytes=active_budget,
+                      effective_mlx_limit_bytes=mlx_limit,
+                      non_mlx_overhead_bytes=NON_MLX_OVERHEAD,
+                      allocator_reserve_bytes=MLX_CACHE_LIMIT,
+                      state_transient_reserve_bytes=state_reserve,
                       saved_prefill_state_bytes=saved_state_bytes)
-    mx.set_memory_limit(effective)
-    mx.set_cache_limit(ALLOCATOR_RESERVE)
+    mx.set_memory_limit(mlx_limit)
+    mx.set_cache_limit(MLX_CACHE_LIMIT)
     # An allocator ceiling does not keep weights resident. Wire MLX-owned buffers
     # before allocating the cache, as the native JITEngine does; never raise sysctl.
-    wired = effective if wired_mode == "resident" else 0
+    wired = min(mlx_limit, recommended) if wired_mode == "resident" else 0
     previous_wired = mx.set_wired_limit(wired)
     allocation.update(wired_mode=wired_mode, wired_limit_bytes=wired,
                       previous_wired_limit_bytes=previous_wired)
@@ -248,9 +304,12 @@ def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
     mx.clear_cache()
     resident = mx.get_active_memory()
     scratch = layout.top_k * layout.payload_nbytes
-    allowance = effective - resident - ALLOCATOR_RESERVE - state_reserve - scratch - runtime_reserve
+    allowance = active_budget - resident - state_reserve - scratch
+    formula_slots = allowance // layout.stride
+    if capacity_slots is not None:
+        allowance = capacity_slots * layout.stride
     allocation.update(resident_mlx_active_bytes=resident, scratch_bytes=scratch,
-                      requested_persistent_pool_bytes=allowance)
+                      requested_persistent_pool_bytes=allowance, formula_slots=formula_slots)
     monitor.check(sample=True)
     if allowance < 0:
         raise MemoryError("Resident weights and explicit reserves leave no expert-pool allowance")
@@ -264,14 +323,18 @@ def load_runtime(strategy, budget_gib, monitor, allocation, saved_state_bytes=0,
             # Two layers ahead: the prediction is read at the next layer and must still
             # precede its target.
             layer.mlp.switch_mlp._skip_gate = following.mlp.gate
-        estimated = resident + pool.allocated_bytes + ALLOCATOR_RESERVE + state_reserve + runtime_reserve
+        estimated = resident + pool.allocated_bytes + MLX_CACHE_LIMIT + state_reserve
+        estimated_process = estimated + NON_MLX_OVERHEAD
         allocation.update(slots=pool.capacity, persistent_pool_bytes=pool.capacity * layout.payload_nbytes,
                           slot_stride_bytes=layout.stride, expert_payload_bytes=layout.payload_nbytes,
                           pool_allocated_bytes=pool.allocated_bytes,
                           estimated_mlx_with_reserves_bytes=estimated,
-                          estimated_process_with_reserves_bytes=estimated + HOST_MARGIN,
-                          unallocated_mlx_headroom_bytes=effective - estimated)
+                          estimated_process_bytes=estimated_process,
+                          estimated_process_headroom_bytes=total - estimated_process,
+                          estimated_process_with_reserves_bytes=estimated_process + safety_margin,
+                          unallocated_mlx_headroom_bytes=mlx_limit - estimated)
         monitor.check(sample=True)
+        ledger_entry("pool_allocated", monitor, allocation)
         return model, pool
     except BaseException:
         pool.close()
@@ -477,7 +540,7 @@ def run(args):
         monitor = ProcessMonitor(args.budget_gib * GIB)
         model, pool = load_runtime(args.strategy, args.budget_gib, monitor, report["allocation"],
                                    max(c["prefill_state_bytes"] for c in manifest["cases"]), args.wired_mode,
-                                   args.runtime_reserve_mib, args.prefetch_depth)
+                                   args.safety_margin_mib, args.prefetch_depth, args.capacity_slots)
         traces = [TraceSwitch(layer.mlp.switch_mlp, monitor) for layer in model.layers]
         for layer, trace in zip(model.layers, traces):
             layer.mlp.switch_mlp = trace
@@ -488,6 +551,7 @@ def run(args):
         step(model, cache, first["pending"], monitor)  # Discarded shader warmup; never shifts the measured prefix.
         drain(pool)
         del cache
+        ledger_entry("after_warmup", monitor, report["allocation"])
         for repeat in range(args.repeat_start, args.repeat_start + args.repeats):
             cases = manifest["cases"] if repeat % 2 == 0 else list(reversed(manifest["cases"]))
             for case in cases:
@@ -583,10 +647,12 @@ def run(args):
                 pool.close()
         finally:
             if monitor is not None:
+                ledger_entry("end_of_run", monitor, report["allocation"])
                 report["memory"] = monitor.close()
                 if report["memory"]["abort_reason"]:
                     report.update(status="rejected", error=report["memory"]["abort_reason"])
             write_json(path, report)
+            print_ledger(report)
     return 0 if report["status"] == "complete" else 1
 
 
@@ -609,8 +675,10 @@ def main():
     bench.add_argument("--run-id", default="")
     bench.add_argument("--wired-mode", choices=("resident", "unwired"), default="resident",
                        help="unwired reproduces the old residency bug for diagnostic A/B only")
-    bench.add_argument("--runtime-reserve-mib", type=int, choices=(0, 1024), default=1024,
-                       help="Runtime/headroom allowance separate from KV, allocator cache and landing slots")
+    bench.add_argument("--safety-margin-mib", type=int, default=256, metavar="N",
+                       help="Explicit process-level safety margin never allocated to the expert pool")
+    bench.add_argument("--capacity-slots", type=int, default=None, metavar="N",
+                       help="Override the computed expert-pool capacity (ladder runs)")
     bench.add_argument("--step-diagnostics", action="store_true",
                        help="Record per-step cache/I-O counters between timed steps; diagnostic runs only")
     bench.add_argument("--prime-resident", action=argparse.BooleanOptionalAction, default=True,
